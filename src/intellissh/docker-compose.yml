@@ -1,0 +1,150 @@
+# ============================================================
+# IntelliSSH 1.2.0 (#879, wave104 draft)
+# - Upstream image clusterzx/intellissh:1.2.0 (Hub tag API,
+#   scout 2026-12-17: amd64 128,678,856 B / arm64 128,224,895 B,
+#   manifest digest sha256:cf4308578ed9...
+#   NOTE: the scout value is the manifest-list digest; the
+#   per-arch digests were re-measured 2026-12-18 (this draft):
+#   amd64 sha256:8c47e95cba90420fb0227611795aebc5649505a7089928ace
+#   346ab7d7d6090a2, arm64 sha256:0b9c2c60432050c3dc23c68325671d0c
+#   5bfc7204ed8e8fecbdae6466dcaf3792. 1.2.0 is still the latest
+#   versioned release (GitHub release v1.2.0, 2025-08-23; only a
+#   README commit since. A `nightly` Hub tag was rebuilt
+#   2026-12-18 but no newer versioned release exists).
+#   LICENSE raw (1066 B, sha256 2f4356aaa587ab6d00a8c83df66ada8e9e0
+#   8c7b94e5befabbb9a2c8385f7742b, Copyright (c) 2025 Clusterzx)
+#   in upstream-LICENSE.txt. GitHub API license field: MIT.
+# - Single container, Vue 3 + Express + SQLite, EXPOSE 3000.
+#   No USER in the Dockerfile (upstream runs as root by default),
+#   no HEALTHCHECK, CMD ["bash", "start.sh"] where start.sh is
+#   `cd /app/server && npm start` (nodemon src/app.js).
+#   NODE_ENV=production is REQUIRED: in dev mode the server
+#   serves ../../client/dist, which does not exist in the image.
+# - Auth (VERIFIED in source, server/src/db/database.js,
+#   server/src/services/authService.js, server/src/api/auth.js,
+#   raw 2026-12-18): sign-in required (JWT + bcrypt, TOTP
+#   optional). First boot creates ONE admin account `admin`
+#   with a random 16-hex-char password printed ONCE in the
+#   Docker log (database.js createAdminUserIfNeeded); change it
+#   immediately. Self-registration is ON by default
+#   (registration_enabled=true seeded in settings; new users get
+#   role `user`): the admin MUST turn it off in Settings after
+#   first login. JWT_SECRET defaults upstream to the well-known
+#   literal 'default_secret_please_change' (authService.js:11);
+#   the wrapper below generates a per-install random secret on
+#   first boot into /app/server/data/.jwt_secret (600) and
+#   exports it, so the known default is never used.
+#   ENCRYPTION_KEY (AES-256-CBC for stored SSH credentials)
+#   defaults to a PUBLISHED constant seeded into the settings
+#   table on first run (database.js insertDefaultSettings);
+#   the env var cannot override it once seeded, so the admin
+#   must rotate the key in Settings after first login. This
+#   is disclosed in the .lang and Remarks; it cannot be fixed
+#   from compose.
+# - Data paths (VERIFIED in source): SQLite DB at
+#   ./data/webssh.db relative to the server CWD /app/server
+#   (DB_PATH env; set absolute in the compose) -> volume
+#   /app/server/data. Upload/download staging at
+#   /app/server/temp (server/src/api/files.js: tempDir =
+#   path.join(__dirname, '../../temp'); mkdirSync at module
+#   load, i.e. the server FAILS TO START as uid 1000 if the
+#   directory cannot be created — the NON-ROOT TRAP for this
+#   app). Hence the SECOND volume mount below:
+#   appdata/temp -> /app/server/temp. Temp files older than
+#   1 hour are deleted by the app itself. No other on-disk
+#   writes were found in the server source (full read of
+#   server/src; SFTP transfers stage through tempDir only).
+# - Terminals use node-pty (server/src/services/sshService.js)
+#   -> the container needs a working /dev/ptmx. TO BE
+#   CONFIRMED by the boot check (pty allocation as uid 1000).
+# - Start command: the wrapper runs `node src/app.js`
+#   directly instead of upstream `npm start` (nodemon): a dev
+#   file watcher is pointless in the container and npm may
+#   want HOME/.npm writes as uid 1000. HOME is pointed at the
+#   appdata folder as a precaution.
+# - External comms (VERIFIED in source, full read of
+#   server/src + client/src, raw 2026-12-18): NO update check,
+#   NO telemetry, NO analytics anywhere. The only outbound
+#   calls are user-triggered: the AI assistant -> OpenAI
+#   https://api.openai.com/v1/chat/completions (only with a
+#   user-entered API key; key empty by default) or the
+#   configured Ollama URL (default http://localhost:11434);
+#   SMTP only if the admin configures it (nodemailer). The
+#   client makes only relative /api/* calls; no external
+#   fonts/CDN (only a local xterm.css import). Donation links
+#   exist in the README only, not in the app UI.
+# - UI languages: en + zh-CN locales in the client
+#   (client/src/locales/en.json, zh-CN.json); i18n is on the
+#   upstream roadmap.
+# - user: "1000:1000" (TOS convention). The Dockerfile sets
+#   NO USER and there is no non-root user in the image. Boot
+#   check must prove node runs as uid 1000 from /app/server,
+#   the DB + temp + secret file land in appdata, pty works,
+#   and no writes appear outside the two volumes.
+# - Healthcheck probe: the server has a dedicated
+#   unauthenticated GET /health endpoint (app.js) returning
+#   {"status":"OK",...}. The image is node:20-slim, which
+#   ships no curl/wget (TO BE CONFIRMED by the boot check),
+#   so the probe is a node one-liner (Etherpad/Dashy
+#   precedent — only the runtime the image itself provides).
+#   GET /health returning 200 as uid 1000 is TO BE CONFIRMED.
+# - No secrets are set in environment as literals (TZ,
+#   NODE_ENV, DB_PATH only; JWT_SECRET is generated at
+#   first boot into the appdata folder).
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: clusterzx/intellissh:1.2.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+      - NODE_ENV=production
+      - DB_PATH=/app/server/data/webssh.db
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/app/server/data
+      - /Volume1/DockerAppData/__APP_ID__/temp:/app/server/temp
+    ports:
+      - "19482:3000"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        # Upstream JWT_SECRET defaults to the well-known literal
+        # 'default_secret_please_change' (authService.js). Generate
+        # a per-install random secret on first boot and keep it in
+        # the appdata folder (mode 600); reuse it on restarts so
+        # issued tokens survive a restart.
+        SECRET_FILE=/app/server/data/.jwt_secret
+        if [ ! -f "$SECRET_FILE" ]; then
+          node -e "require('fs').writeFileSync('/app/server/data/.jwt_secret', require('crypto').randomBytes(32).toString('hex'), {mode: 0o600})"
+        fi
+        export JWT_SECRET="$(cat "$SECRET_FILE")"
+        # Upstream start.sh runs `npm start` (nodemon, a dev file
+        # watcher). Run node directly: same server, no watcher,
+        # no npm HOME writes as uid 1000. NODE_ENV=production is
+        # required so the server serves the built client from
+        # /app/server/public (dev mode looks for ../../client/dist,
+        # which is not in the image). DB_PATH is set absolute in
+        # the compose, so the SQLite DB lands in /app/server/data
+        # regardless of CWD; temp staging lives in /app/server/temp
+        # (second volume above — files.js creates it at load time
+        # and the server cannot start as uid 1000 without it).
+        export HOME=/app/server/data
+        cd /app/server
+        exec node src/app.js
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/health', function (res) { process.exit(res.statusCode === 200 ? 0 : 1); }).on('error', function () { process.exit(1); })"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19482
+    protocol: http
